@@ -214,8 +214,12 @@ export default function SatinAlma() {
     }
   }
 
-  // Bakiyesi biten saat bakiyeli paket aktif sayılmaz (sunucudaki mantıkla aynı).
-  const aktifPaket = musteriPaketleri.find((p) => !p.suresi_dolmus_mu && (p.tur !== "bakiye" || (p.kalan_dakika ?? 0) > 0)) ?? null;
+  // API bitiş, satın alma zamanı ve kimlik sırasıyla döndürür.
+  const uygun = musteriPaketleri.filter((p) => !p.suresi_dolmus_mu && (p.tur !== "bakiye" || (p.kalan_dakika ?? 0) > 0));
+  const aktifPaket = uygun[0];
+  const bakiyeler = uygun.filter((p) => p.tur === "bakiye");
+  const kalanSure = bakiyeler.reduce((n, p) => n + (p.kalan_dakika ?? 0), 0);
+  const kalanDeger = bakiyeler.reduce((n, p) => n + (p.kalan_deger_kurus ?? 0), 0);
 
   return (
     <div className="page page--wide">
@@ -309,9 +313,9 @@ export default function SatinAlma() {
                 <span>
                   Aktif paket: <strong>{aktifPaket.ad}</strong> ·{" "}
                   {aktifPaket.tur === "bakiye"
-                    ? `Kalan: ${formatSureMetni(aktifPaket.kalan_dakika ?? 0)} · ${formatKurus(aktifPaket.kalan_deger_kurus ?? 0)} değerinde`
+                    ? `Kalan: ${formatSureMetni(kalanSure)}${bakiyeler.length > 1 ? ` (${bakiyeler.length} paket)` : ""} · ${formatKurus(kalanDeger)} değerinde`
                     : `${hakMetni(aktifPaket)} · ${abonelikOzetiMetni(aktifPaket)}`}{" "}
-                  · {aktifPaket.gecerlilik_bitis} tarihine kadar
+                · İlk bitiş: {aktifPaket.gecerlilik_bitis}
                 </span>
               ) : (
                 <span className="muted">Aktif paketi yok.</span>

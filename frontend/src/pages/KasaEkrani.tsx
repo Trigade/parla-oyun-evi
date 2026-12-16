@@ -1,3 +1,4 @@
+
 import { useEffect, useState } from "react";
 import {
   api,
@@ -17,6 +18,16 @@ type SorguTipi = "tc" | "telefon" | "ad";
 
 function formatKurus(kurus: number) {
   return (kurus / 100).toLocaleString("tr-TR", { style: "currency", currency: "TRY" });
+}
+
+function icecekEmojisi(ad: string) {
+  const metin = ad.toLocaleLowerCase("tr-TR");
+  if (metin.includes("kahve")) return "☕";
+  if (metin.includes("meyve suyu")) return "🧃";
+  if (/(^|[^\p{L}\p{M}\p{N}_])su($|[^\p{L}\p{M}\p{N}_])/u.test(metin)) return "💧";
+  if (metin.includes("soda")) return "🫧";
+  if (metin.includes("çay")) return "🍵";
+  return "🥤";
 }
 
 // Backend'deki RoundDownToTen ile aynı mantık: en yakın 10 TL'ye aşağı yuvarlar.
@@ -69,12 +80,35 @@ export default function KasaEkrani() {
   const [indirimAcik, setIndirimAcik] = useState(false);
   const [indirimTipi, setIndirimTipi] = useState<"tutar" | "yuzde">("tutar");
   const [indirimDeger, setIndirimDeger] = useState("");
+  const [menu, setMenu] = useState<Awaited<ReturnType<typeof api.menu>>>([]);
+  const [liste, setListe] = useState<Awaited<ReturnType<typeof api.icecekler>>>([]);
+  const [icecekTip, setIcecekTip] = useState("");
+  const [yenile, setYenile] = useState(0);
+  useEffect(() => {
+    setIcecekTip("");
+    setListe([]);
+    if (seciliSessionId) api.menu().then(setMenu).catch(e => setHata(e.message));
+  }, [seciliSessionId]);
+
+  async function degistir(islem: Promise<unknown>) {
+    setKapatiliyor(true);
+    try {
+      await islem;
+      await refresh();
+      setYenile(v => v + 1);
+    } catch (e) { setHata((e as Error).message); }
+    finally { setKapatiliyor(false); }
+  }
   const { isAdmin } = useAuth();
   const [ozelTutar, setOzelTutar] = useState("");
   // Yönetici süre düzeltmesi: null = kapalı (gerçek süre), dolu = Saat/Dakika girdileri.
   const [sureDuzelt, setSureDuzelt] = useState<{ saat: string; dakika: string } | null>(null);
 
-  const [paketDurumu, setPaketDurumu] = useState<PackageStatus | null>(null);
+  const [paketSorgu, setPaketSorgu] = useState<{ id: number; durum: PackageStatus | null } | null>(null);
+  const [paketSorguDeneme, setPaketSorguDeneme] = useState(0);
+  const seciliPaketSorgu = paketSorgu?.id === seciliSessionId ? paketSorgu : null;
+  const paketDurumu = seciliPaketSorgu?.durum ?? null;
+  const paketSorguHatasi = seciliPaketSorgu?.durum === null;
 
   const [sureSecimi, setSureSecimi] = useState<number | null>(null);
 
@@ -269,7 +303,7 @@ export default function KasaEkrani() {
     setIndirimDeger("");
     setOzelTutar("");
     setSureDuzelt(null);
-    setPaketDurumu(null);
+    setPaketSorgu(null);
     setAsimOnayAcik(false);
   }
 
@@ -277,33 +311,42 @@ export default function KasaEkrani() {
   // bugün ne kadar hakkı kaldı) kasiyere gösterilmek üzere alınır.
   useEffect(() => {
     const session = sessions.find((s) => s.id === seciliSessionId);
-    setSureDuzelt(null);
     if (!session) {
-      setPaketDurumu(null);
+      setPaketSorgu(null);
       return;
     }
     let iptal = false;
     api
       .getCustomerPackageStatus(session.customer_id)
       .then((sonuc) => {
-        if (!iptal) setPaketDurumu(sonuc);
+        if (!iptal) setPaketSorgu({ id: session.id, durum: sonuc });
       })
       .catch(() => {
-        if (!iptal) setPaketDurumu(null);
+        if (!iptal) setPaketSorgu({ id: session.id, durum: null });
       });
     return () => {
       iptal = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [seciliSessionId]);
+  }, [seciliSessionId, paketSorguDeneme]);
+
+  function oturumSec(id: number) {
+    if (id === seciliSessionId) return;
+    setPaketSorgu(null);
+    setSureDuzelt(null);
+    setSeciliSessionId(id);
+  }
 
   // paketModu: "" normal tahsilat, "ucretsiz" tamamı pakete sayılır,
   // "asim" günlük hak kadarı pakete sayılıp aşan süre tahsil edilir.
   async function odendiIsaretle(
     id: number,
     odemeTipi: "nakit" | "kredi_karti" | "paket",
-    paketModu: "" | "ucretsiz" | "asim" = ""
+    paketModu: "" | "ucretsiz" | "asim" = "",
+    ucretsiz = paketModu === "ucretsiz"
   ) {
+    if (tahsilatEngelli) return;
+    if (ucretsiz && paketModu === "asim" && !asimToleransIcinde) return;
     setHata(null);
     setBilgi(null);
     setKapatiliyor(true);
@@ -311,14 +354,14 @@ export default function KasaEkrani() {
       const sonuc = await api.closeSession(
         id,
         odemeTipi,
-        paketModu === "ucretsiz" ? false : yuvarla,
-        paketModu === "ucretsiz" ? 0 : indirimKurus,
+        ucretsiz ? false : yuvarla,
+        ucretsiz ? null : paketModu === "asim" ? asimOdeme.indirim : normalOdeme.indirim,
         paketModu,
-        paketModu === "ucretsiz" ? undefined : ozelTutarKurus,
-        duzeltilmisDakika
+        ucretsiz ? undefined : ozelTutarKurus,
+        duzeltilmisDakika, ucretsiz ? icecekTip : undefined
       );
       if (sonuc.silindi) {
-        setBilgi("Oturum 1 dakikadan kısa sürdüğü için ücretsiz kapatıldı (kayıt silindi); paketten düşülmedi ve ücret alınmadı.");
+        setBilgi("Bir dakikadan kısa oturum için süre ücreti alınmadı. Tahsil edilen " + formatKurus(sonuc.genel_toplam_kurus));
       }
       seciliSessionSifirla();
       await refresh();
@@ -336,7 +379,7 @@ export default function KasaEkrani() {
     setHata(null);
     setKapatiliyor(true);
     try {
-      await api.payEarlySession(id, odemeTipi, odemeTipi === "paket" ? false : yuvarla, odemeTipi === "paket" ? 0 : indirimKurus, ozelTutarKurus);
+      await api.payEarlySession(id, odemeTipi, odemeTipi === "paket" ? false : yuvarla, odemeTipi === "paket" ? 0 : erkenOdeme.indirim, ozelTutarKurus);
       seciliSessionSifirla();
       await refresh();
     } catch (e) {
@@ -352,7 +395,7 @@ export default function KasaEkrani() {
     setHata(null);
     setKapatiliyor(true);
     try {
-      await api.checkOutSession(id);
+      await api.checkOutSession(id, icecekTip);
       seciliSessionSifirla();
       await refresh();
     } catch (e) {
@@ -385,13 +428,39 @@ export default function KasaEkrani() {
   }
 
   const seciliSession = sessions.find((s) => s.id === seciliSessionId) ?? null;
+  const borc = seciliSession?.icecek_toplam_kurus;
+  const icecekTutar = borc ?? 0;
+  const secimEksik = borc != null && !icecekTip;
+  const icecekGruplari = new Map<string, (typeof liste)[number]>();
+  for (const satir of liste) {
+    const anahtar = `${satir.urun_id}-${Boolean(satir.odeme_tipi)}`;
+    const grup = icecekGruplari.get(anahtar);
+    if (grup) {
+      grup.adet += satir.adet;
+      grup.tutar_kurus += satir.tutar_kurus;
+      grup.id = Math.max(grup.id, satir.id);
+    } else {
+      icecekGruplari.set(anahtar, { ...satir });
+    }
+  }
+  const gruplar = [...icecekGruplari.values()];
+  useEffect(() => {
+    if (!seciliSessionId) return;
+    let aktif = true;
+    api.icecekler(seciliSessionId).then(rows => { if (aktif) setListe(rows); })
+      .catch(e => { if (aktif) setHata(e.message); });
+    return () => { aktif = false; };
+  }, [seciliSessionId, borc, yenile]);
+
   const canliDakika = seciliSession
     ? Math.max(0, Math.floor((simdi - new Date(seciliSession.giris_zamani).getTime()) / 60000))
     : 0;
-  // Yönetici süre düzeltmesi geçerliyse (>= 1 dk) tüm fiyat/paket hesapları bu süreyle yapılır.
-  const sureDuzeltSayi = sureDuzelt ? (Number(sureDuzelt.saat) || 0) * 60 + (Number(sureDuzelt.dakika) || 0) : 0;
-  const duzeltilmisDakika = isAdmin && sureDuzelt && sureDuzeltSayi >= 1 ? Math.floor(sureDuzeltSayi) : undefined;
-  const efektifDakika = duzeltilmisDakika ?? canliDakika;
+  const sureDuzeltSayi = sureDuzelt ? Number(sureDuzelt.saat) * 60 + Number(sureDuzelt.dakika) : 0;
+  const sureDuzeltGecersiz = isAdmin && sureDuzelt !== null &&
+    (!Number.isInteger(sureDuzeltSayi) || sureDuzeltSayi < 1 || sureDuzeltSayi > 2880);
+  const duzeltilmisDakika = isAdmin && sureDuzelt && !sureDuzeltGecersiz ? sureDuzeltSayi : undefined;
+  const efektifDakika = sureDuzeltGecersiz ? 0 : duzeltilmisDakika ?? canliDakika;
+  const tahsilatEngelli = kapatiliyor || paketDurumu === null || sureDuzeltGecersiz;
   const seciliSuresiDoldu =
     seciliSession?.sure_secimi_dakika != null && canliDakika >= seciliSession.sure_secimi_dakika;
 
@@ -432,25 +501,33 @@ export default function KasaEkrani() {
     paketVar && !bakiyePaketi && ((paketAsanDakika > 0 && !asimToleransIcinde) || paketDurumu?.gun_hakki_doldu_mu === true);
 
   const tahminiTutarHam = tierUcretiHesapla(efektifDakika, pricingPolicy);
-  const yuvarlanmisTutar = tahminiTutarHam != null && yuvarla ? yuvarlaKurus(tahminiTutarHam) : tahminiTutarHam;
-
-  const indirimDegerSayi = Number(indirimDeger.replace(",", "."));
-  let indirimKurus = 0;
-  if (indirimAcik && yuvarlanmisTutar != null && Number.isFinite(indirimDegerSayi) && indirimDegerSayi > 0) {
-    indirimKurus =
-      indirimTipi === "tutar"
-        ? Math.round(indirimDegerSayi * 100)
-        : Math.round(yuvarlanmisTutar * (indirimDegerSayi / 100));
-    if (indirimKurus > yuvarlanmisTutar) indirimKurus = yuvarlanmisTutar;
-  }
   // Özel tutar (yalnızca yönetici): doluysa yuvarlama/indirim yok sayılır, tahsilat bu tutardır.
   const ozelTutarSayi = Number(ozelTutar.replace(",", "."));
   const ozelTutarKurus =
     isAdmin && ozelTutar.trim() !== "" && Number.isFinite(ozelTutarSayi) && ozelTutarSayi >= 0
       ? Math.round(ozelTutarSayi * 100)
       : undefined;
-  const tahminiTutar =
-    ozelTutarKurus ?? (yuvarlanmisTutar != null ? yuvarlanmisTutar - indirimKurus : null);
+  function odemeHesapla(hamTutar: number | null) {
+    const matrah = hamTutar != null && yuvarla ? yuvarlaKurus(hamTutar) : hamTutar;
+    const deger = Number(indirimDeger.replace(",", "."));
+    let indirim = 0;
+    if (indirimAcik && matrah != null && Number.isFinite(deger) && deger > 0) {
+      const tutar = indirimTipi === "tutar" ? deger * 100 : matrah * (deger / 100);
+      indirim = Math.min(matrah, Math.round(tutar));
+    }
+    if (ozelTutarKurus !== undefined) return { indirim: 0, net: Math.max(0, ozelTutarKurus - icecekTutar) };
+    return { indirim, net: (matrah == null ? null : matrah - indirim) };
+  }
+
+  const normalOdeme = odemeHesapla(tahminiTutarHam);
+  const asimOdeme = odemeHesapla(paketAsanTutar);
+  const erkenOdeme = odemeHesapla(
+    seciliSession?.sure_secimi_dakika == null
+      ? null
+      : tierUcretiHesapla(seciliSession.sure_secimi_dakika, pricingPolicy)
+  );
+  const tahminiTutar = normalOdeme.net;
+  const normalToplam = (tahminiTutarHam ?? 0) + icecekTutar;
 
   return (
     <div className="page">
@@ -774,6 +851,13 @@ export default function KasaEkrani() {
             </div>
           )}
 
+          {borc != null && (seciliSession.on_odeme_yapildi_mi || paketDurumu?.var) && (
+            <label>İçecek ödemesi · {formatKurus(icecekTutar)}
+              <select value={icecekTip} onChange={e => setIcecekTip(e.target.value)}>
+                <option value="">Seçin</option><option value="nakit">Nakit</option><option value="kredi_karti">Kart</option>
+              </select>
+            </label>
+          )}
           {seciliSession.on_odeme_yapildi_mi ? (
             <>
               <div className="alert alert--success" style={{ marginTop: 16 }}>
@@ -782,7 +866,7 @@ export default function KasaEkrani() {
               <div className="field-row" style={{ marginTop: 8 }}>
                 <button
                   className="accent"
-                  disabled={kapatiliyor}
+                  disabled={secimEksik || kapatiliyor}
                   onClick={() => cikisYaptiIsaretle(seciliSession.id)}
                 >
                   Çıkış Yaptı
@@ -802,10 +886,10 @@ export default function KasaEkrani() {
                     <div className="stat-card__value" style={{ fontSize: 18 }}>{paketDurumu?.ad}</div>
                   </div>
                 )}
-                {indirimKurus > 0 && (
+                {normalOdeme.indirim > 0 && (
                   <div className="stat-card">
                     <div className="stat-card__label">İndirim</div>
-                    <div className="stat-card__value">-{formatKurus(indirimKurus)}</div>
+                    <div className="stat-card__value">-{formatKurus(normalOdeme.indirim)}</div>
                   </div>
                 )}
                 <div className="stat-card">
@@ -815,6 +899,18 @@ export default function KasaEkrani() {
                   </div>
                 </div>
               </div>
+
+              {paketSorguHatasi && (
+                <div className="alert alert--error">
+                  Paket bilgisi alınamadı{" "}
+                  <button className="ghost" onClick={() => {
+                    setPaketSorgu(null);
+                    setPaketSorguDeneme((deneme) => deneme + 1);
+                  }}>
+                    Tekrar Dene
+                  </button>
+                </div>
+              )}
 
               {paketVar && (
                 <div
@@ -834,7 +930,7 @@ export default function KasaEkrani() {
                     <div>
                       Kalan bakiye: {formatSureMetni(paketDurumu?.kalan_dakika ?? 0)} (
                       {formatKurus(paketDurumu?.kalan_deger_kurus ?? 0)} değerinde) / toplam{" "}
-                      {formatSureMetni(paketDurumu?.toplam_dakika ?? 0)} · Geçerlilik: {paketDurumu?.gecerlilik_bitis}
+                      {formatSureMetni(paketDurumu?.toplam_dakika ?? 0)}{(paketDurumu?.bakiye_paket_sayisi ?? 0) > 1 ? ` (${paketDurumu?.bakiye_paket_sayisi} paket) · İlk bitiş:` : " · Geçerlilik:"} {paketDurumu?.gecerlilik_bitis}
                     </div>
                   ) : (
                     <>
@@ -854,8 +950,8 @@ export default function KasaEkrani() {
                   {paketAsanDakika > 0 && (
                     <div className="alert alert--warn" style={{ marginTop: 10, marginBottom: 0 }}>
                       ⚠ {bakiyePaketi ? "Kalan bakiyeyi" : "Günlük hakkı"} {formatSureMetni(paketAsanDakika)} aşıyor
-                      {paketAsanTutar != null && paketAsanTutar > 0
-                        ? ` · aşan süre ücreti ${formatKurus(paketAsanTutar)}`
+                      {!asimToleransIcinde && asimOdeme.net != null
+                        ? ` · aşan süre ücreti ${formatKurus(asimOdeme.net)}`
                         : paketAsanTutar === 0 ? " · tolerans içinde, aşan süre ücretsiz" : ""}
                       .{bakiyePaketi && !asimToleransIcinde && " Ücretsiz düşülemez; aşan kısmı tahsil edin."}
                     </div>
@@ -863,11 +959,11 @@ export default function KasaEkrani() {
                   <div className="field-row" style={{ marginTop: 10 }}>
                     <button
                       className="secondary"
-                      disabled={kapatiliyor || (bakiyePaketi && paketAsanDakika > 0 && !asimToleransIcinde)}
+                      disabled={secimEksik || tahsilatEngelli || (bakiyePaketi && paketAsanDakika > 0 && !asimToleransIcinde)}
                       onClick={() =>
                         // Bakiye aşımı tolerans içindeyse "asim" modu 0 TL ile kapatır (backend ücretsiz modu bakiye aşımında reddeder).
                         bakiyePaketi && asimToleransIcinde
-                          ? odendiIsaretle(seciliSession.id, "nakit", "asim")
+                          ? odendiIsaretle(seciliSession.id, "nakit", "asim", true)
                           : abonelikUyarisi
                             ? setAsimOnayAcik(true)
                             : odendiIsaretle(seciliSession.id, "paket", "ucretsiz")
@@ -879,14 +975,14 @@ export default function KasaEkrani() {
                       <>
                         <button
                           className="ghost"
-                          disabled={kapatiliyor}
+                          disabled={tahsilatEngelli}
                           onClick={() => odendiIsaretle(seciliSession.id, "nakit", "asim")}
                         >
                           Aşanı Tahsil Et: Nakit
                         </button>
                         <button
                           className="ghost"
-                          disabled={kapatiliyor}
+                          disabled={tahsilatEngelli}
                           onClick={() => odendiIsaretle(seciliSession.id, "kredi_karti", "asim")}
                         >
                           Aşanı Tahsil Et: Kredi Kartı
@@ -905,7 +1001,7 @@ export default function KasaEkrani() {
                     disabled={ozelTutarKurus !== undefined}
                     onChange={(e) => setYuvarla(e.target.checked)}
                   />
-                  Yuvarla (en yakın 10 TL'ye)
+                  10 TL'ye aşağı yuvarla
                 </label>
                 <button className="ghost" disabled={ozelTutarKurus !== undefined} onClick={() => setIndirimAcik((v) => !v)}>
                   {indirimAcik ? "İndirimi Kaldır" : "İndirim Uygula"}
@@ -975,6 +1071,9 @@ export default function KasaEkrani() {
                       Süreyi Düzenle
                     </button>
                   )}
+                  {sureDuzeltGecersiz && (
+                    <span role="alert">Toplam süre 1–2880 arasında tam dakika olmalıdır.</span>
+                  )}
                   {duzeltilmisDakika !== undefined && (
                     <span className="muted" style={{ fontSize: 14 }}>
                       Süre düzeltildi: {formatSureMetni(duzeltilmisDakika)} (gerçek: {formatSureMetni(canliDakika)})
@@ -986,7 +1085,7 @@ export default function KasaEkrani() {
               {isAdmin && (
                 <div className="field-row" style={{ marginTop: 8, alignItems: "center" }}>
                   <div className="field" style={{ maxWidth: 180 }}>
-                    <label>Özel Tutar (TL)</label>
+                    <label>Özel Toplam Tutar (TL)</label>
                     <input
                       type="text"
                       inputMode="decimal"
@@ -997,23 +1096,28 @@ export default function KasaEkrani() {
                   </div>
                   {ozelTutarKurus !== undefined && (
                     <span className="muted" style={{ fontSize: 14 }}>
-                      Özel tutar uygulanıyor; normal ücret: {tahminiTutarHam != null ? formatKurus(tahminiTutarHam) : "—"}
+                      Özel tutar uygulanıyor; normal ücret: {tahminiTutarHam != null ? formatKurus(normalToplam) : "—"}
                     </span>
                   )}
                 </div>
               )}
 
+              {ozelTutarKurus !== undefined ? (
+                <p>Normal toplam {formatKurus(normalToplam)} → Özel tutar {formatKurus(ozelTutarKurus)} · <strong>Genel toplam {formatKurus(ozelTutarKurus)}</strong></p>
+              ) : (
+                <p>Oturum ücreti {formatKurus(efektifDakika ? tahminiTutar ?? 0 : 0)} · İçecekler {formatKurus(icecekTutar)} · <strong>Genel toplam {formatKurus((efektifDakika ? tahminiTutar ?? 0 : 0) + icecekTutar)}</strong></p>
+              )}
               <div className="field-row" style={{ marginTop: 8 }}>
                 <button
                   className="secondary"
-                  disabled={kapatiliyor}
+                  disabled={tahsilatEngelli}
                   onClick={() => odendiIsaretle(seciliSession.id, "nakit")}
                 >
                   Nakit Ödendi
                 </button>
                 <button
                   className="accent"
-                  disabled={kapatiliyor}
+                  disabled={tahsilatEngelli}
                   onClick={() => odendiIsaretle(seciliSession.id, "kredi_karti")}
                 >
                   Kredi Kartı Ödendi
@@ -1025,23 +1129,20 @@ export default function KasaEkrani() {
                   <p className="muted" style={{ marginBottom: 8 }}>
                     Bu oturum süreli açıldı ({formatSureMetni(seciliSession.sure_secimi_dakika)}). Müşteri daha çıkmadan
                     ödemeyi şimdiden ({formatSureMetni(seciliSession.sure_secimi_dakika)} üzerinden,{" "}
-                    {(() => {
-                      const t = tierUcretiHesapla(seciliSession.sure_secimi_dakika, pricingPolicy);
-                      return t != null ? formatKurus(t) : "—";
-                    })()}
+                    {erkenOdeme.net != null ? formatKurus(ozelTutarKurus ?? (erkenOdeme.net + icecekTutar)) : "—"}
                     ) alabilirsiniz.
                   </p>
                   <div className="field-row">
                     <button
                       className="ghost"
-                      disabled={kapatiliyor}
+                      disabled={tahsilatEngelli}
                       onClick={() => erkenOdeIsaretle(seciliSession.id, "nakit")}
                     >
                       Erken Öde: Nakit
                     </button>
                     <button
                       className="ghost"
-                      disabled={kapatiliyor}
+                      disabled={tahsilatEngelli}
                       onClick={() => erkenOdeIsaretle(seciliSession.id, "kredi_karti")}
                     >
                       Erken Öde: Kredi Kartı
@@ -1065,6 +1166,28 @@ export default function KasaEkrani() {
               )}
             </>
           )}
+          <section style={{marginTop:20}}>
+            <h3>İçecekler</h3>
+            <div style={{display:"flex", flexWrap:"wrap", gap:8}}>
+              {menu.map(u => <button key={u.id} className="ghost" disabled={kapatiliyor || !gunAcik}
+                onClick={() => degistir(api.icecekEkle(seciliSession.id,u.id))}><span aria-hidden="true">{icecekEmojisi(u.ad)}</span>{" "}{u.ad} · {formatKurus(u.fiyat_kurus)}</button>)}
+            </div>
+            {gruplar.filter(v => !v.odeme_tipi).map(v => (
+              <div key={v.id} style={{ display: "flex", alignItems: "center", gap: 4, marginBlock: 4, whiteSpace: "nowrap" }}>
+                <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis" }} title={v.urun_adi}>{v.adet} × {v.urun_adi} · {formatKurus(v.tutar_kurus)}</span>
+                <button className="ghost" style={{ padding: "2px 8px" }} aria-label={`${v.urun_adi} azalt`} disabled={kapatiliyor}
+                  onClick={() => degistir(api.icecekKaldir(seciliSession.id, v.id))}>−</button>
+                <button className="ghost" style={{ padding: "2px 8px" }} aria-label={`${v.urun_adi} artır`} disabled={kapatiliyor || !gunAcik}
+                  onClick={() => degistir(api.icecekEkle(seciliSession.id, v.urun_id))}>+</button>
+              </div>
+            ))}
+            {gruplar.filter(v => v.odeme_tipi).map(v => (
+              <div key={v.id} style={{ marginBlock: 4, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                {v.adet} × {v.urun_adi} · {formatKurus(v.tutar_kurus)} · Ödendi
+              </div>
+            ))}
+            <strong>İçecek toplamı {formatKurus(liste.reduce((sum,v) => sum + v.tutar_kurus,0))} · Kalan {formatKurus(icecekTutar)}</strong>
+          </section>
         </div>
       )}
 
@@ -1087,7 +1210,7 @@ export default function KasaEkrani() {
                 return (
                   <tr
                     key={s.id}
-                    onClick={() => setSeciliSessionId(s.id)}
+                    onClick={() => oturumSec(s.id)}
                     style={{
                       cursor: "pointer",
                       background: doldu
@@ -1099,6 +1222,7 @@ export default function KasaEkrani() {
                   >
                     <td>
                       {s.ad} {s.soyad}
+                      {s.icecek_toplam_kurus != null && <span className="badge">☕ {s.icecek_toplam_kurus / 100} TL</span>}
                       {s.on_odeme_yapildi_mi && (
                         <span className="badge badge--nakit" style={{ marginLeft: 8 }}>Ödendi</span>
                       )}
@@ -1134,10 +1258,13 @@ export default function KasaEkrani() {
                   {formatSureMetni(paketKalanGunlukDakika)} · İçeride geçen: {formatSureMetni(efektifDakika)} →{" "}
                   <strong>{formatSureMetni(paketAsanDakika)} fazla.</strong>
                 </p>
-                {paketAsanTutar != null && (
+                {(asimToleransIcinde || asimOdeme.net != null) && (
                   <p style={{ marginBottom: 8 }}>
                     Aşan {formatSureMetni(paketAsanDakika)}'in ücreti:{" "}
-                    <strong>{paketAsanTutar > 0 ? formatKurus(paketAsanTutar) : "tolerans içinde, ücretsiz"}</strong>
+                    <strong>{asimToleransIcinde ? "tolerans içinde, ücretsiz" : asimOdeme.net != null && formatKurus(asimOdeme.net)}</strong>
+                    {ozelTutarKurus !== undefined && paketAsanTutar != null && (
+                      <span> · Normal toplam {formatKurus(paketAsanTutar + icecekTutar)} → Özel tutar {formatKurus(ozelTutarKurus)}</span>
+                    )}
                   </p>
                 )}
               </>
@@ -1150,17 +1277,17 @@ export default function KasaEkrani() {
             <div className="field-row" style={{ marginTop: 16 }}>
               {paketAsanDakika > 0 && (
                 <>
-                  <button disabled={kapatiliyor} onClick={() => odendiIsaretle(seciliSession.id, "nakit", "asim")}>
+                  <button disabled={tahsilatEngelli} onClick={() => odendiIsaretle(seciliSession.id, "nakit", "asim")}>
                     Aşanı Tahsil Et: Nakit
                   </button>
-                  <button disabled={kapatiliyor} onClick={() => odendiIsaretle(seciliSession.id, "kredi_karti", "asim")}>
+                  <button disabled={tahsilatEngelli} onClick={() => odendiIsaretle(seciliSession.id, "kredi_karti", "asim")}>
                     Aşanı Tahsil Et: Kredi Kartı
                   </button>
                 </>
               )}
               <button
                 className="accent"
-                disabled={kapatiliyor}
+                disabled={secimEksik || tahsilatEngelli}
                 onClick={() => odendiIsaretle(seciliSession.id, "paket", "ucretsiz")}
               >
                 Yine de Ücretsiz Düş
@@ -1204,7 +1331,7 @@ export default function KasaEkrani() {
 
             <button
               onClick={() => {
-                setSeciliSessionId(suresiDolanUyari.id);
+                oturumSec(suresiDolanUyari.id);
                 setSuresiDolanUyari(null);
               }}
             >

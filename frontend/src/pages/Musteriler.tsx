@@ -28,7 +28,7 @@ function kalanSureKutusu(d: PackageStatus | null) {
   if (d.tur === "bakiye") {
     const kalan = d.kalan_dakika ?? 0;
     const toplam = d.toplam_dakika ?? 0;
-    metin = `${formatSureMetni(kalan)} kaldı`;
+    metin = `${formatSureMetni(kalan)} kaldı` + ((d.bakiye_paket_sayisi ?? 0) > 1 ? ` (${d.bakiye_paket_sayisi} paket)` : "");
     if (kalan <= 0) sinif = "badge--bitti";
     else if (kalan <= toplam * 0.25) sinif = "badge--uyari";
   } else if (d.gun_hakki_doldu_mu) {

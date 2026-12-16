@@ -41,7 +41,7 @@ test("yönetici kasada özel tutar (123,45 TL) ile Nakit kapatır; tahsilat bu t
   await loginViaStorage(page, ADMIN_USERNAME, ADMIN_PASSWORD);
   await page.goto("/");
   await page.getByRole("cell", { name: `${ad} Yonetici` }).click();
-  await fieldInput(page, "Özel Tutar (TL)").fill("123,45");
+  await fieldInput(page, "Özel Toplam Tutar (TL)").fill("123,45");
   await expect(page.getByText(/Özel tutar uygulanıyor/)).toBeVisible();
   await page.getByRole("button", { name: "Nakit Ödendi" }).click();
   await expect(page.getByRole("cell", { name: `${ad} Yonetici` })).toHaveCount(0, { timeout: 10000 });
@@ -64,7 +64,7 @@ test("yönetici olmayan kullanıcı kasada özel tutar alanını görmez", async
     await page.goto("/");
     await page.getByRole("cell", { name: `${ad} Kasiyer` }).click();
     await expect(page.getByRole("button", { name: "Nakit Ödendi" })).toBeVisible();
-    await expect(page.getByText("Özel Tutar (TL)")).toHaveCount(0);
+    await expect(page.getByText("Özel Toplam Tutar (TL)")).toHaveCount(0);
   } finally {
     await api.deleteUser(token, kasiyer.id);
   }

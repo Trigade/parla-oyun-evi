@@ -25,6 +25,7 @@ type openSessionView struct {
 	// Yalnızca erken ödemesi alınmış oturumlarda doludur (alınan tutar ve
 	// ödeme tipi); Gün Sonu ekranı bu oturumları ödenmemiş gibi göstermesin diye.
 	TahsilTutarKurus *int64  `json:"tahsil_tutar_kurus,omitempty"`
+	IcecekToplam     *int64  `json:"icecek_toplam_kurus"`
 	OdemeTipi        *string `json:"odeme_tipi,omitempty"`
 }
 
@@ -38,7 +39,7 @@ type openSessionView struct {
 func (a *API) ListOpenSessions(w http.ResponseWriter, r *http.Request) {
 	rows, err := a.DB.Query(r.Context(), `
 		SELECT s.id, s.customer_id, c.ad, c.soyad, s.giris_zamani, s.sure_secimi_dakika, s.on_odeme_yapildi_mi,
-			s.tahsil_tutar_kurus, s.odeme_tipi
+			s.tahsil_tutar_kurus, s.odeme_tipi, (SELECT sum(tutar_kurus)::bigint FROM icecek_satislari WHERE session_id=s.id AND odeme_tipi IS NULL AND NOT iptal_edildi)
 		FROM sessions s
 		JOIN customers c ON c.id = s.customer_id
 		WHERE s.durum = 'acik'
@@ -53,7 +54,7 @@ func (a *API) ListOpenSessions(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var v openSessionView
 		if err := rows.Scan(&v.ID, &v.CustomerID, &v.Ad, &v.Soyad, &v.GirisZamani, &v.SureSecimiDakika, &v.OnOdemeYapildiMi,
-			&v.TahsilTutarKurus, &v.OdemeTipi); err != nil {
+			&v.TahsilTutarKurus, &v.OdemeTipi, &v.IcecekToplam); err != nil {
 			writeServerError(w, http.StatusInternalServerError, "satır okunamadı", err)
 			return
 		}
@@ -64,9 +65,10 @@ func (a *API) ListOpenSessions(w http.ResponseWriter, r *http.Request) {
 }
 
 type closeSessionRequest struct {
-	OdemeTipi    string `json:"odeme_tipi"` // "nakit" | "kredi_karti" | "paket"
-	Yuvarla      bool   `json:"yuvarla"`
-	IndirimKurus int64  `json:"indirim_kurus"` // sabit tutar veya yüzdeden hesaplanmış, frontend gönderir
+	IcecekOdemeTipi string `json:"icecek_odeme_tipi"`
+	OdemeTipi       string `json:"odeme_tipi"` // "nakit" | "kredi_karti" | "paket"
+	Yuvarla         bool   `json:"yuvarla"`
+	IndirimKurus    int64  `json:"indirim_kurus"` // sabit tutar veya yüzdeden hesaplanmış, frontend gönderir
 	// PaketModu, müşterinin abonelik paketi varsa kasiyerin verdiği karardır:
 	//   ""         → paket kullanılmaz, tüm süre normal fiyatlandırılır
 	//   "ucretsiz" → oturumun tamamı pakete sayılır, ücret alınmaz
@@ -243,23 +245,40 @@ func (a *API) CloseSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if toplamDakika == 0 {
-		if _, err := tx.Exec(ctx, `DELETE FROM sessions WHERE id = $1`, id); err != nil {
+		icecek, alindi := icecekTahsilEt(w, r, tx, id, icecekTipi(req.OdemeTipi, req.IcecekOdemeTipi, req.PaketModu != ""))
+		if !alindi {
+			return
+		}
+		// İçecek tahsil edildiyse raporda oturum bağlantısı korunur.
+		tag, err := tx.Exec(ctx, `DELETE FROM sessions WHERE id=$1 AND NOT EXISTS (
+ SELECT 1 FROM icecek_satislari WHERE session_id=$1 AND NOT iptal_edildi)`, id)
+		if err != nil {
 			writeServerError(w, http.StatusInternalServerError, "oturum silinemedi", err)
 			return
+		}
+		silindi := tag.RowsAffected() == 1
+		if !silindi {
+			if _, err = tx.Exec(ctx, `UPDATE sessions SET durum='kapali', cikis_zamani=$2, toplam_dakika=0,
+ orijinal_tutar_kurus=0, tahsil_tutar_kurus=0, indirim_kurus=0, odeme_tipi=$3 WHERE id=$1`, id, cikisZamani, req.OdemeTipi); err != nil {
+				writeServerError(w, http.StatusInternalServerError, "Oturum kapatılamadı", err)
+				return
+			}
 		}
 		if err := tx.Commit(ctx); err != nil {
 			writeError(w, http.StatusInternalServerError, "İşlem tamamlanamadı, lütfen tekrar deneyin.")
 			return
 		}
-		islemDetay(r, map[string]any{"silindi": true, "toplam_dakika": 0, "paketten_dusulmedi": true})
+		islemDetay(r, map[string]any{"silindi": silindi, "toplam_dakika": 0, "paketten_dusulmedi": true})
 		writeJSON(w, http.StatusOK, map[string]any{
+			"icecek_toplam_kurus":  icecek,
+			"genel_toplam_kurus":   icecek,
 			"id":                   id,
 			"toplam_dakika":        int64(0),
 			"orijinal_tutar_kurus": int64(0),
 			"tahsil_tutar_kurus":   int64(0),
 			"indirim_kurus":        int64(0),
 			"odeme_tipi":           req.OdemeTipi,
-			"silindi":              true,
+			"silindi":              silindi,
 		})
 		return
 	}
@@ -272,7 +291,7 @@ func (a *API) CloseSession(w http.ResponseWriter, r *http.Request) {
 	var paketDusulen int64
 	ucretlendirilecekDakika := toplamDakika
 	if req.PaketModu != "" {
-		durum, err := aktifPaketDurumu(ctx, tx, customerID)
+		durum, err := paketleriOku(ctx, tx, customerID, true)
 		if err != nil {
 			writeServerError(w, http.StatusInternalServerError, "paket durumu alınamadı", err)
 			return
@@ -283,30 +302,28 @@ func (a *API) CloseSession(w http.ResponseWriter, r *http.Request) {
 		}
 		paketID = &durum.CustomerPackageID
 		if durum.Tur == "bakiye" {
-			// Eşzamanlı iki kapatma bakiyeyi eksiye düşürmesin diye satır kilitlenir
-			// ve kalan bakiye kilit altında yeniden okunur.
-			if err := tx.QueryRow(ctx,
-				`SELECT kalan_dakika FROM customer_packages WHERE id = $1 FOR UPDATE`, durum.CustomerPackageID,
-			).Scan(&durum.KalanDakika); err != nil {
-				writeServerError(w, http.StatusInternalServerError, "paket bakiyesi alınamadı", err)
-				return
-			}
-			var asiyor bool
-			paketDusulen, ucretlendirilecekDakika, asiyor = bakiyedenDus(toplamDakika, durum.KalanDakika)
+			dusumler, asim := bakiyeleriSiraylaDus(durum.kalanlar, toplamDakika)
+			paketDusulen = toplamDakika - asim
+			ucretlendirilecekDakika = asim
+			asiyor := asim > 0
 			islemDetay(r, map[string]any{"customer_package_id": durum.CustomerPackageID, "paket_turu": "bakiye", "kalan_dakika_once": durum.KalanDakika})
 			if asiyor && req.PaketModu == "ucretsiz" {
 				writeError(w, http.StatusConflict, "Oturum süresi paketin kalan bakiyesini aşıyor. Aşan kısmı tahsil etmek için 'Aşanı Tahsil Et' seçeneğini kullanın.")
 				return
 			}
-			if paketDusulen > 0 {
-				if _, err := tx.Exec(ctx,
-					`UPDATE customer_packages SET kalan_dakika = kalan_dakika - $1 WHERE id = $2`,
-					paketDusulen, durum.CustomerPackageID); err != nil {
+			var detay []map[string]int64
+			for i, dakika := range dusumler {
+				if dakika == 0 {
+					continue
+				}
+				id, once := durum.bakiyeIDs[i], durum.kalanlar[i]
+				if _, err := tx.Exec(ctx, `UPDATE customer_packages SET kalan_dakika = kalan_dakika - $1 WHERE id = $2`, dakika, id); err != nil {
 					writeServerError(w, http.StatusInternalServerError, "paket bakiyesi güncellenemedi", err)
 					return
 				}
+				detay = append(detay, map[string]int64{"id": id, "once": once, "sonra": once - dakika})
 			}
-			islemDetay(r, map[string]any{"kalan_dakika_sonra": durum.KalanDakika - paketDusulen})
+			islemDetay(r, map[string]any{"paket_dusumleri": detay, "kalan_dakika_sonra": durum.KalanDakika - paketDusulen})
 		} else if req.PaketModu == "ucretsiz" {
 			paketDusulen = toplamDakika
 			ucretlendirilecekDakika = 0
@@ -332,29 +349,27 @@ func (a *API) CloseSession(w http.ResponseWriter, r *http.Request) {
 				"kalan_gunluk_dakika_once": durum.KalanGunlukDakika,
 			})
 		}
-		// Paket aşımı tolerans içindeyse ücretsizdir; tolerans üstündeyse
-		// tierUcretiniHesapla zaten toleransı düşerek ücretlendirir.
-		if req.PaketModu == "asim" && ucretlendirilecekDakika > 0 {
-			_, _, tolerans, err := aktifPolitikaVersiyonu(ctx, tx)
-			if err != nil {
-				writeServerError(w, http.StatusInternalServerError, "Aktif bir fiyat politikası tanımlı değil, lütfen yöneticinize bildirin.", err)
-				return
-			}
-			ucretlendirilecekDakika = asimUcretlenecekDakika(ucretlendirilecekDakika, tolerans)
-		}
-		islemDetay(r, map[string]any{"paketten_dusulen_dakika": paketDusulen, "ucretlendirilen_dakika": ucretlendirilecekDakika})
 	}
 
 	var orijinalTutar int64
 	var pricingTierVersionID, pricingTierID *int64
 	if ucretlendirilecekDakika > 0 {
-		versionID, tierID, tutarKurus, err := tierUcretiniHesapla(ctx, tx, ucretlendirilecekDakika)
+		versionID, _, tolerans, err := aktifPolitikaVersiyonu(ctx, tx)
+		if err == nil && req.PaketModu == "asim" {
+			ucretlendirilecekDakika = asimUcretlenecekDakika(ucretlendirilecekDakika, tolerans)
+		}
+		if err == nil && ucretlendirilecekDakika > 0 {
+			var tierID int64
+			_, tierID, orijinalTutar, err = surumUcretiniHesapla(ctx, tx, ucretlendirilecekDakika, versionID, tolerans)
+			pricingTierVersionID, pricingTierID = &versionID, &tierID
+		}
 		if err != nil {
 			writeServerError(w, http.StatusInternalServerError, "Aktif bir fiyat politikası tanımlı değil, lütfen yöneticinize bildirin.", err)
 			return
 		}
-		pricingTierVersionID, pricingTierID = &versionID, &tierID
-		orijinalTutar = tutarKurus
+	}
+	if req.PaketModu != "" {
+		islemDetay(r, map[string]any{"paketten_dusulen_dakika": paketDusulen, "ucretlendirilen_dakika": ucretlendirilecekDakika})
 	}
 
 	tahsilTutar := orijinalTutar
@@ -367,8 +382,14 @@ func (a *API) CloseSession(w http.ResponseWriter, r *http.Request) {
 		indirimKurus = tahsilTutar
 	}
 	tahsilTutar -= indirimKurus
+	normalIcecek, icecek, ozelOturum, alindi := icecekHesabiniKapat(w, r, tx, id, icecekTipi(req.OdemeTipi, req.IcecekOdemeTipi, req.OdemeTipi == "paket" || req.PaketModu == "asim" && orijinalTutar == 0), req.OzelTutarKurus)
+	if !alindi {
+		return
+	}
 	if req.OzelTutarKurus != nil {
-		tahsilTutar, indirimKurus = ozelTutarHesapla(orijinalTutar, *req.OzelTutarKurus)
+		orijinalTutar += normalIcecek
+		_, indirimKurus = ozelTutarHesapla(orijinalTutar, *req.OzelTutarKurus)
+		tahsilTutar = ozelOturum
 	}
 
 	if _, err := tx.Exec(ctx, `
@@ -414,6 +435,8 @@ func (a *API) CloseSession(w http.ResponseWriter, r *http.Request) {
 		islemDetay(r, map[string]any{"ozel_tutar_kurus": *req.OzelTutarKurus})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
+		"icecek_toplam_kurus":     icecek,
+		"genel_toplam_kurus":      icecek + tahsilTutar,
 		"id":                      id,
 		"toplam_dakika":           toplamDakika,
 		"orijinal_tutar_kurus":    orijinalTutar,
@@ -514,8 +537,14 @@ func (a *API) PayEarlySession(w http.ResponseWriter, r *http.Request) {
 		indirimKurus = tahsilTutar
 	}
 	tahsilTutar -= indirimKurus
+	normalIcecek, icecek, ozelOturum, alindi := icecekHesabiniKapat(w, r, tx, id, req.OdemeTipi, req.OzelTutarKurus)
+	if !alindi {
+		return
+	}
 	if req.OzelTutarKurus != nil {
-		tahsilTutar, indirimKurus = ozelTutarHesapla(orijinalTutar, *req.OzelTutarKurus)
+		orijinalTutar += normalIcecek
+		_, indirimKurus = ozelTutarHesapla(orijinalTutar, *req.OzelTutarKurus)
+		tahsilTutar = ozelOturum
 	}
 
 	if _, err := tx.Exec(ctx, `
@@ -553,6 +582,8 @@ func (a *API) PayEarlySession(w http.ResponseWriter, r *http.Request) {
 		islemDetay(r, map[string]any{"ozel_tutar_kurus": *req.OzelTutarKurus})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
+		"icecek_toplam_kurus":     icecek,
+		"genel_toplam_kurus":      icecek + tahsilTutar,
 		"id":                      id,
 		"toplam_dakika":           toplamDakika,
 		"orijinal_tutar_kurus":    orijinalTutar,
@@ -610,12 +641,25 @@ func (a *API) CheckOutSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var req struct {
+		IcecekOdemeTipi string `json:"icecek_odeme_tipi"`
+	}
+	if r.ContentLength != 0 && json.NewDecoder(r.Body).Decode(&req) != nil {
+		writeError(w, http.StatusBadRequest, "Geçersiz istek")
+		return
+	}
+	icecek, alindi := icecekTahsilEt(w, r, tx, id, req.IcecekOdemeTipi)
+	if !alindi {
+		return
+	}
 	if err := tx.Commit(ctx); err != nil {
 		writeError(w, http.StatusInternalServerError, "İşlem tamamlanamadı, lütfen tekrar deneyin.")
 		return
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{"id": id, "cikis_yapildi": true})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"icecek_toplam_kurus": icecek,
+		"genel_toplam_kurus":  icecek, "id": id, "cikis_yapildi": true})
 }
 
 type extendSessionRequest struct {
@@ -697,9 +741,10 @@ func (a *API) ExtendSessionDuration(w http.ResponseWriter, r *http.Request) {
 }
 
 type manualCloseRequest struct {
-	CikisZamani time.Time `json:"cikis_zamani"`
-	OdemeTipi   string    `json:"odeme_tipi"`
-	Yuvarla     bool      `json:"yuvarla"`
+	CikisZamani     time.Time `json:"cikis_zamani"`
+	IcecekOdemeTipi string    `json:"icecek_odeme_tipi"`
+	OdemeTipi       string    `json:"odeme_tipi"`
+	Yuvarla         bool      `json:"yuvarla"`
 }
 
 // ManualCloseSession gün sonu işleminde açık kalmış (unutulmuş çıkış) bir
@@ -737,13 +782,14 @@ func (a *API) ManualCloseSession(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback(ctx)
 
+	var onOdemeZamani *time.Time
 	var girisZamani time.Time
 	var durum string
 	var customerID int64
 	var onOdemeYapildiMi bool
 	if err := tx.QueryRow(ctx,
-		`SELECT giris_zamani, durum, customer_id, on_odeme_yapildi_mi FROM sessions WHERE id = $1 FOR UPDATE`, id,
-	).Scan(&girisZamani, &durum, &customerID, &onOdemeYapildiMi); err != nil {
+		`SELECT giris_zamani, durum, customer_id, on_odeme_yapildi_mi, on_odeme_zamani FROM sessions WHERE id = $1 FOR UPDATE`, id,
+	).Scan(&girisZamani, &durum, &customerID, &onOdemeYapildiMi, &onOdemeZamani); err != nil {
 		writeError(w, http.StatusNotFound, "oturum bulunamadı")
 		return
 	}
@@ -756,16 +802,13 @@ func (a *API) ManualCloseSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "Çıkış zamanı gerekli.")
 		return
 	}
-	if req.CikisZamani.Before(girisZamani) {
-		writeError(w, http.StatusBadRequest, "çıkış zamanı giriş zamanından önce olamaz")
+	cikis, mesaj := manuelCikisZamani(req.CikisZamani, time.Now(), girisZamani, onOdemeZamani)
+	if mesaj != "" {
+		writeError(w, http.StatusBadRequest, mesaj)
 		return
 	}
-	// Gelecek tarihli çıkış tutarı şişirir ve oturumu gün sonu raporunun
-	// aralığı dışında bırakır; 1 dk saat kayması toleransı tanınır.
-	if req.CikisZamani.After(time.Now().Add(time.Minute)) {
-		writeError(w, http.StatusBadRequest, "Çıkış zamanı ileri bir tarih olamaz.")
-		return
-	}
+	req.CikisZamani = cikis
+	islemDetay(r, map[string]any{"cikis_zamani": cikis})
 
 	// Ödemesi erkenden alınmış bir oturum gün sonunda "unutulmuş" gibi
 	// görünse de tutar zaten donmuştur; yeniden hesaplamadan sadece kapatılır.
@@ -785,12 +828,18 @@ func (a *API) ManualCloseSession(w http.ResponseWriter, r *http.Request) {
 			writeServerError(w, http.StatusInternalServerError, "audit log yazılamadı", err)
 			return
 		}
+		icecek, alindi := icecekTahsilEt(w, r, tx, id, req.IcecekOdemeTipi)
+		if !alindi {
+			return
+		}
 		if err := tx.Commit(ctx); err != nil {
 			writeError(w, http.StatusInternalServerError, "İşlem tamamlanamadı, lütfen tekrar deneyin.")
 			return
 		}
 		islemDetay(r, map[string]any{"on_odeme_yapildi_mi": true})
-		writeJSON(w, http.StatusOK, map[string]any{"id": id, "manuel_kapatildi": true, "on_odeme_yapildi_mi": true})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"icecek_toplam_kurus": icecek,
+			"genel_toplam_kurus":  icecek, "id": id, "manuel_kapatildi": true, "on_odeme_yapildi_mi": true})
 		return
 	}
 
@@ -837,6 +886,10 @@ func (a *API) ManualCloseSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	icecek, alindi := icecekTahsilEt(w, r, tx, id, req.IcecekOdemeTipi)
+	if !alindi {
+		return
+	}
 	if err := tx.Commit(ctx); err != nil {
 		writeError(w, http.StatusInternalServerError, "İşlem tamamlanamadı, lütfen tekrar deneyin.")
 		return
@@ -844,10 +897,28 @@ func (a *API) ManualCloseSession(w http.ResponseWriter, r *http.Request) {
 
 	islemDetay(r, map[string]any{"toplam_dakika": toplamDakika, "orijinal_tutar_kurus": orijinalTutar, "tahsil_tutar_kurus": tahsilTutar})
 	writeJSON(w, http.StatusOK, map[string]any{
+		"icecek_toplam_kurus":  icecek,
+		"genel_toplam_kurus":   icecek + tahsilTutar,
 		"id":                   id,
 		"toplam_dakika":        toplamDakika,
 		"orijinal_tutar_kurus": orijinalTutar,
 		"tahsil_tutar_kurus":   tahsilTutar,
 		"manuel_kapatildi":     true,
 	})
+}
+
+func manuelCikisZamani(cikis, simdi, giris time.Time, onOdeme *time.Time) (time.Time, string) {
+	if cikis.After(simdi.Add(time.Minute)) {
+		return time.Time{}, "Çıkış zamanı ileri bir tarih olamaz."
+	}
+	if cikis.After(simdi) {
+		cikis = simdi
+	}
+	if cikis.Before(giris) {
+		return time.Time{}, "çıkış zamanı giriş zamanından önce olamaz"
+	}
+	if onOdeme != nil && cikis.Before(*onOdeme) {
+		return time.Time{}, "Çıkış zamanı ön ödeme zamanından önce olamaz."
+	}
+	return cikis, ""
 }

@@ -118,3 +118,38 @@ test("kalan bakiyeyi aşan oturumda 'Paketten Düş' devre dışıdır; 'Aşanı
   expect(oturum.paketten_dusulen_dakika).toBe(540);
   expect(oturum.tahsil_tutar_kurus).toBeGreaterThan(0);
 });
+
+test("250 dakika önce eski bakiyeyi bitirir, yeni paketten 50 dakika düşer", async () => {
+  const token = await api.adminToken();
+  await api.ensureGunAcik(token);
+  const kimlik = { tc: genValidTC(), ad: `E2EFifo${Date.now()}`, soyad: "Musteri", telefon: genValidPhone() };
+  const c = await api.createCheckedInTestCustomer(token, kimlik);
+  const tanimlar: number[] = [];
+  try {
+    async function satinAl(dakika: number) {
+      const tanim = await api.createPackageDefinition(token, {
+        tur: "bakiye", ad: `E2E FIFO ${dakika} ${Date.now()}`, dakika, aylik_ucret_kurus: PAKET_KURUS,
+      });
+      tanimlar.push(tanim.id);
+      return api.purchasePackage(token, c.customerId, tanim.id);
+    }
+    const ilk = await satinAl(300);
+    oturumGirisiniGeriCek(c.sessionId, 100);
+    await api.closeSession(token, c.sessionId, "nakit", "ucretsiz");
+    const ikinci = await satinAl(200);
+    expect((await api.getPackageStatus(token, c.customerId)).kalan_dakika).toBe(400);
+    const { tc: numara, ...bilgiler } = kimlik;
+    const { oturum } = await api.startSession(token, { ...bilgiler, tc_kimlik_no: numara });
+    oturumGirisiniGeriCek(oturum.id, 250);
+    await api.closeSession(token, oturum.id, "nakit", "ucretsiz");
+    const paketler = await api.listCustomerPackages(token, c.customerId);
+    expect(paketler.find(p => p.id === ilk.id)!.kalan_dakika ?? 0).toBe(0);
+    expect(paketler.find(p => p.id === ikinci.id)!.kalan_dakika).toBe(150);
+    const kapanan = (await api.getCustomerSessions(token, c.customerId)).find(s => s.id === oturum.id)!;
+    expect(kapanan.paketten_dusulen_dakika).toBe(250);
+    expect(kapanan.tahsil_tutar_kurus).toBe(0);
+  } finally {
+    if (c.customerId > 2) testMusterileriniSil([c.customerId]);
+    for (const id of tanimlar) if (id > 4) psql(`UPDATE package_definitions SET aktif = false WHERE id = ${id}`);
+  }
+});

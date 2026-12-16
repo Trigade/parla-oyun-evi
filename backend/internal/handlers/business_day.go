@@ -1,12 +1,14 @@
 package handlers
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"strconv"
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/jackc/pgx/v5"
 
 	"parla-oyun-evi/backend/internal/assets"
 	"parla-oyun-evi/backend/internal/auth"
@@ -119,6 +121,16 @@ func (a *API) EndBusinessDay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var adSoyad string
+	err = tx.QueryRow(ctx, `SELECT c.ad || ' ' || c.soyad FROM icecek_satislari i JOIN customers c ON c.id=i.customer_id WHERE i.odeme_tipi IS NULL AND NOT i.iptal_edildi LIMIT 1`).Scan(&adSoyad)
+	if err == nil {
+		writeError(w, http.StatusConflict, "Ödenmemiş içecek hesabı var: "+adSoyad)
+		return
+	}
+	if err != pgx.ErrNoRows {
+		writeServerError(w, http.StatusInternalServerError, "İçecek kontrolü yapılamadı", err)
+		return
+	}
 	var odenmemisAcikOturumSayisi int64
 	if err := tx.QueryRow(ctx,
 		`SELECT COUNT(*) FROM sessions WHERE durum = 'acik' AND NOT on_odeme_yapildi_mi`,
@@ -156,7 +168,7 @@ func (a *API) EndBusinessDay(w http.ResponseWriter, r *http.Request) {
 	// Rapor, oturumları ödemenin alındığı ana göre filtreler: erken ödemede
 	// bu an on_odeme_zamani'dir, diğerlerinde çıkış anı.
 	rows, err := tx.Query(ctx, `
-		SELECT c.ad, c.soyad, `+oturumRaporKolonlari+`
+		SELECT (SELECT sum(COALESCE(tahsil_tutar_kurus,tutar_kurus))::bigint FROM icecek_satislari WHERE session_id=s.id AND NOT iptal_edildi AND tahsil_zamani BETWEEN $1 AND $2), c.ad, c.soyad, `+oturumRaporKolonlari+`
 		FROM sessions s
 		JOIN customers c ON c.id = s.customer_id
 		WHERE s.durum = 'kapali'
@@ -175,7 +187,8 @@ func (a *API) EndBusinessDay(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var ad, soyad string
 		var o oturumKaydi
-		if err := o.scan(rows, &ad, &soyad); err != nil {
+		var icecek *int64
+		if err := o.scan(rows, &icecek, &ad, &soyad); err != nil {
 			rows.Close()
 			writeServerError(w, http.StatusInternalServerError, "satır okunamadı", err)
 			return
@@ -183,6 +196,10 @@ func (a *API) EndBusinessDay(w http.ResponseWriter, r *http.Request) {
 		tableRows = append(tableRows, append([]string{
 			ad + " " + soyad, tarihSaat(o.Giris), tarihSaat(o.Cikis),
 		}, o.hucreler()...))
+		if icecek != nil {
+			row := tableRows[len(tableRows)-1]
+			row[8] = "İçecek: " + formatKurusStr(*icecek) + " " + row[8]
+		}
 		toplam.ekle(o)
 	}
 	rows.Close()
@@ -231,19 +248,53 @@ func (a *API) EndBusinessDay(w http.ResponseWriter, r *http.Request) {
 	}
 	paketRows.Close()
 
+	icecekRows, err := tx.Query(ctx, "SELECT urun_adi,adet,COALESCE(tahsil_tutar_kurus,tutar_kurus),odeme_tipi,tahsil_zamani FROM icecek_satislari WHERE tahsil_zamani BETWEEN $1 AND $2 AND NOT iptal_edildi ORDER BY tahsil_zamani", acilisZamani, kapanisZamani)
+	if err != nil {
+		writeServerError(w, 500, "İçecekler alınamadı", err)
+		return
+	}
+	defer icecekRows.Close()
+	var nakit, kart, adet int64
+	for icecekRows.Next() {
+		var ad, tip string
+		var n, t int64
+		var z time.Time
+		if err := icecekRows.Scan(&ad, &n, &t, &tip, &z); err != nil {
+			writeServerError(w, 500, "Satış okunamadı", err)
+			return
+		}
+		adet += n
+		toplam.Normal += t
+		toplam.Tahsil += t
+		if tip == "nakit" {
+			nakit += t
+			toplam.NakitKurus += t
+			toplam.NakitSayisi++
+		} else {
+			kart += t
+			toplam.KartKurus += t
+			toplam.KartSayisi++
+		}
+		tableRows = append(tableRows, []string{"İçecek Satışı", tarihSaat(z), "—", "—", formatKurusStr(t), "—", formatKurusStr(t), odemeTipiEtiketStr(&tip), fmt.Sprintf("%d × %s", n, ad)})
+	}
+	if err := icecekRows.Err(); err != nil {
+		writeServerError(w, 500, "Satışlar okunamadı", err)
+		return
+	}
 	ozet := append([]string{
-		fmt.Sprintf("Gün Başı: %s", acilisZamani.Format("02.01.2006 15:04")),
-		fmt.Sprintf("Gün Sonu: %s", kapanisZamani.Format("02.01.2006 15:04")),
+		fmt.Sprintf("Gün Başı: %s", acilisZamani.In(BusinessLocation).Format("02.01.2006 15:04")),
+		fmt.Sprintf("Gün Sonu: %s", kapanisZamani.In(BusinessLocation).Format("02.01.2006 15:04")),
 	}, toplam.ozet()...)
 	if paketSatisSayisi > 0 {
 		ozet = append(ozet, fmt.Sprintf("Paket Satışı: %d adet · %s (ciroya dahil)", paketSatisSayisi, formatKurusStr(paketSatisKurus)))
 	}
 
+	ozet = append(ozet, fmt.Sprintf("İçecek Satışı: %d adet · %s (ciroya dahil) · Nakit %s / Kart %s", adet, formatKurusStr(nakit+kart), formatKurusStr(nakit), formatKurusStr(kart)))
 	rapor := pdf.Report{
 		LogoJPEG:     assets.LogoJPEG,
 		BaslikUst:    "Parla Oyun Evi",
 		BaslikAlt:    "Gün Sonu Raporu",
-		TarihEtiket:  kapanisZamani.Format("02.01.2006"),
+		TarihEtiket:  kapanisZamani.In(BusinessLocation).Format("02.01.2006"),
 		SummaryLines: ozet,
 		Headers:      []string{"Müşteri", "Giriş", "Çıkış", "Süre", "Normal Ücret", "İndirim", "Tahsil Edilen", "Ödeme", "Açıklama"},
 		Rows:         tableRows,
@@ -264,8 +315,19 @@ func (a *API) EndBusinessDay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	filename := fmt.Sprintf("gun_sonu_%s.pdf", kapanisZamani.Format("2006-01-02"))
+	filename := fmt.Sprintf("gun_sonu_%s.pdf", kapanisZamani.In(BusinessLocation).Format("2006-01-02"))
 	w.Header().Set("Content-Type", "application/pdf")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
 	w.Write(docBytes)
+}
+
+func acikGunuKilitle(w http.ResponseWriter, ctx context.Context, tx pgx.Tx) bool {
+	var gunID int64
+	err := tx.QueryRow(ctx, "SELECT id FROM business_days WHERE durum = 'acik' LIMIT 1 FOR SHARE").Scan(&gunID)
+	if err == pgx.ErrNoRows {
+		writeError(w, http.StatusConflict, "gün henüz başlatılmadı, önce 'Gün Başı' yapın")
+	} else if err != nil {
+		writeServerError(w, http.StatusInternalServerError, "açık gün kontrol edilemedi", err)
+	}
+	return err == nil
 }

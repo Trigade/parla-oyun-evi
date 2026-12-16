@@ -49,7 +49,7 @@ export default function Dashboard() {
   const [preset, setPreset] = useState<Preset>("bugun");
   const [from, setFrom] = useState(() => presetRange("bugun").from);
   const [to, setTo] = useState(() => presetRange("bugun").to);
-  const [report, setReport] = useState<Report | null>(null);
+  const [veri, setReport] = useState<Report | null>(null);
   const [hata, setHata] = useState<string | null>(null);
   const [yukleniyor, setYukleniyor] = useState(false);
   const [indiriliyor, setIndiriliyor] = useState(false);
@@ -93,6 +93,13 @@ export default function Dashboard() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [from, to]);
 
+  const [kaynak, setKaynak] = useState("");
+  const secim = veri?.kaynaklar?.[kaynak];
+  const report = veri && secim ? {
+    ...secim,
+    oturum_sayisi: secim.sayisi,
+    gunluk_kirilim: veri.gunluk_kirilim.map(d => ({ ...d, ciro_kurus: d.kaynaklar[kaynak] })),
+  } : veri;
   const maxCiro = report ? Math.max(1, ...report.gunluk_kirilim.map((d) => d.ciro_kurus)) : 1;
   const toplamTutar = report ? report.nakit_kurus + report.kredi_karti_kurus : 0;
   const nakitOrani = report && toplamTutar > 0 ? Math.round((report.nakit_kurus / toplamTutar) * 100) : 0;
@@ -100,6 +107,11 @@ export default function Dashboard() {
   return (
     <div className="page">
       <h1>Yönetici Dashboard'u</h1>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 16 }}>
+        {Object.entries({ "": "Tümü", oturum: "Oturum Geliri", paket: "Paket Satış Geliri", icecek: "İçecek Geliri" }).map(([id, ad]) =>
+          <button key={id} aria-pressed={id === kaynak} className={id === kaynak ? "" : "ghost"} onClick={() => setKaynak(id)}>{ad}</button>
+        )}
+      </div>
       <p className="muted" style={{ marginBottom: 20 }}>Ciro, oturum sayısı ve ödeme tipi dağılımını inceleyin.</p>
 
       <div className="card" style={{ marginBottom: 20 }}>
@@ -140,7 +152,7 @@ export default function Dashboard() {
               <div className="stat-card__value">{formatKurus(report.toplam_ciro_kurus)}</div>
             </div>
             <div className="stat-card">
-              <div className="stat-card__label">Oturum Sayısı</div>
+              <div className="stat-card__label">{kaynak === "paket" ? "Paket Satış Sayısı" : kaynak === "icecek" ? "Satış Kalemi Sayısı" : "Oturum Sayısı"}</div>
               <div className="stat-card__value">{report.oturum_sayisi}</div>
             </div>
             <div className="stat-card">

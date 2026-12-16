@@ -191,11 +191,12 @@ export async function listOpenSessions(token: string): Promise<OpenSession[]> {
 export async function closeSession(
   token: string,
   id: number,
-  odemeTipi: "nakit" | "kredi_karti" = "nakit"
+  odemeTipi: "nakit" | "kredi_karti" = "nakit",
+  paketModu?: "ucretsiz"
 ): Promise<void> {
   await req(
     `/sessions/${id}/close`,
-    { method: "POST", body: JSON.stringify({ odeme_tipi: odemeTipi, yuvarla: false, indirim_kurus: 0 }) },
+    { method: "POST", body: JSON.stringify({ paket_modu: paketModu, odeme_tipi: odemeTipi, yuvarla: false, indirim_kurus: 0 }) },
     token
   );
 }
