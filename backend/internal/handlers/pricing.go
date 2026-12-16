@@ -189,9 +189,9 @@ type tierRow struct {
 	tutar                int64
 }
 
-// tierUcretiSaf, DB'den bağımsız saf hesaplamadır. Tolerans: ücret,
-// max(1, dakika-tolerans) dakikanın ücretidir; blok sınırını tolerans kadar
-// aşan süre bir sonraki bloğa atlamaz (tur sınırları dahil). dakika 0 ise 0.
+// tierUcretiSaf, DB'den bağımsız saf hesaplamadır. İlk tolerans dakikası ücretsizdir.
+// Sonrasında ücret, dakika-tolerans süresinin ücretidir; blok sınırını tolerans
+// kadar aşan süre bir sonraki bloğa atlamaz (tur sınırları dahil).
 // Frontend'deki tierUcretiHesapla (api/client.ts) ile birebir aynı olmalıdır.
 func tierUcretiSaf(tiers []tierRow, tolerans int, dakika int64) (tierID int64, tutarKurus int64, err error) {
 	if len(tiers) == 0 {
@@ -202,8 +202,8 @@ func tierUcretiSaf(tiers []tierRow, tolerans int, dakika int64) (tierID int64, t
 	}
 	if dakika > 0 {
 		dakika -= int64(tolerans)
-		if dakika < 1 {
-			dakika = 1
+		if dakika < 0 {
+			dakika = 0
 		}
 	}
 
@@ -255,6 +255,11 @@ func tierUcretiniHesapla(ctx context.Context, q querier, dakika int64) (versionI
 		return 0, 0, 0, fmt.Errorf("aktif fiyat politikası bulunamadı: %w", err)
 	}
 
+	return surumUcretiniHesapla(ctx, q, dakika, versionID, tolerans)
+}
+
+func surumUcretiniHesapla(ctx context.Context, q querier, dakika, versionID int64, tolerans int) (int64, int64, int64, error) {
+	var tierID, tutarKurus int64
 	rows, err := q.Query(ctx, `
 		SELECT id, min_dakika, max_dakika, tutar_kurus FROM pricing_tiers
 		WHERE version_id = $1 ORDER BY sira ASC`, versionID)
@@ -346,6 +351,27 @@ type createPricingPolicyRequest struct {
 	Tiers                   []createPricingTierRequest `json:"tiers"`
 }
 
+func fiyatBloklariniDogrula(tiers []createPricingTierRequest) error {
+	if len(tiers) < 1 || len(tiers) > 20 {
+		return fmt.Errorf("1 ile 20 arasında fiyat bloğu girin")
+	}
+	sort.Slice(tiers, func(i, j int) bool { return tiers[i].MinDakika < tiers[j].MinDakika })
+	var baslangic int64
+	for _, t := range tiers {
+		if t.MinDakika != baslangic {
+			return fmt.Errorf("bloklar 0'dan başlamalı, aralıksız ve çakışmasız olmalıdır")
+		}
+		if t.MaxDakika <= t.MinDakika || t.MaxDakika > 1440 {
+			return fmt.Errorf("blok bitişi başlangıçtan büyük ve en fazla 1440 dakika olmalıdır")
+		}
+		if t.TutarKurus < 0 {
+			return fmt.Errorf("blok ücreti negatif olamaz")
+		}
+		baslangic = t.MaxDakika + 1
+	}
+	return nil
+}
+
 // CreatePricingTierVersion yeni bir blok fiyat politikası (tiers seti) ekler.
 // Versiyonlanır: yeni kayıt eklemek geçmiş kapanmış oturumların hesaplanmış
 // tutarlarını etkilemez, kaydedildiği andan itibaren geçerli olur.
@@ -365,48 +391,9 @@ func (a *API) CreatePricingTierVersion(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "Gönderilen bilgiler okunamadı, lütfen sayfayı yenileyip tekrar deneyin.")
 		return
 	}
-	if len(req.Tiers) == 0 {
-		writeError(w, http.StatusBadRequest, "en az bir fiyat bloğu tanımlanmalıdır")
+	if err := fiyatBloklariniDogrula(req.Tiers); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
-	}
-	sort.Slice(req.Tiers, func(i, j int) bool { return req.Tiers[i].MinDakika < req.Tiers[j].MinDakika })
-
-	if req.Tiers[0].MinDakika != 0 {
-		writeError(w, http.StatusBadRequest, "ilk blok 0 dakikadan başlamalıdır")
-		return
-	}
-	for i, t := range req.Tiers {
-		if t.MinDakika < 0 {
-			writeError(w, http.StatusBadRequest, "blok başlangıç dakikası negatif olamaz")
-			return
-		}
-		if t.TutarKurus < 0 {
-			writeError(w, http.StatusBadRequest, "blok ücreti negatif olamaz")
-			return
-		}
-		if t.MaxDakika < t.MinDakika {
-			writeError(w, http.StatusBadRequest, "blok üst sınırı alt sınırından küçük olamaz")
-			return
-		}
-		if i < len(req.Tiers)-1 && req.Tiers[i+1].MinDakika != t.MaxDakika+1 {
-			writeError(w, http.StatusBadRequest, "bloklar aralıksız ve çakışmasız olmalıdır (her blok bir öncekinin bittiği dakikadan devam etmelidir)")
-			return
-		}
-	}
-	// Blok süreleri sabittir (30 dk, 60 dk, 90 dk, 2 saat, 3 saat, 5 saat,
-	// 10 saat); Fiyat Politikası ekranında yalnızca ücretler güncellenir.
-	// Aynı liste frontend'de (pages/FiyatPolitikasi.tsx) ve varsayılan
-	// fiyatları yazan 0015 migration'ında da tanımlıdır.
-	sabitBlokBitisleri := []int64{30, 60, 90, 120, 180, 300, 600}
-	if len(req.Tiers) != len(sabitBlokBitisleri) {
-		writeError(w, http.StatusBadRequest, "Fiyat blokları sabittir, yalnızca ücretler güncellenebilir.")
-		return
-	}
-	for i, t := range req.Tiers {
-		if t.MaxDakika != sabitBlokBitisleri[i] {
-			writeError(w, http.StatusBadRequest, "Fiyat blokları sabittir, yalnızca ücretler güncellenebilir.")
-			return
-		}
 	}
 
 	tolerans := varsayilanToleransDakika

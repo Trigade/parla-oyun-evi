@@ -3,7 +3,6 @@ import { ADMIN_USERNAME, ADMIN_PASSWORD } from "../utils/api";
 import * as api from "../utils/api";
 import { loginViaStorage } from "../utils/auth";
 
-// Fiyatlandırma artık dakika başı kural değil, sabit süre blokları (Fiyat Politikası) üzerinden.
 async function gotoFiyatPolitikasi(page: Page) {
   await loginViaStorage(page, ADMIN_USERNAME, ADMIN_PASSWORD);
   await page.goto("/fiyat-politikasi");
@@ -11,21 +10,21 @@ async function gotoFiyatPolitikasi(page: Page) {
 }
 
 test.describe("Fiyat Politikası", () => {
-  test("sabit süre blokları ve fiyat geçmişi görüntülenir", async ({ page }) => {
+  test("süre blokları düzenlenir ve fiyat geçmişi görüntülenir", async ({ page }) => {
     await gotoFiyatPolitikasi(page);
     await expect(page.getByRole("heading", { name: "Ücretleri Güncelle" })).toBeVisible();
-    for (const etiket of ["30 Dakika", "60 Dakika", "90 Dakika", "2 Saat", "3 Saat", "5 Saat", "10 Saat"]) {
-      await expect(page.getByLabel(etiket, { exact: true })).toBeVisible();
-    }
+    await page.getByLabel("1. blok bitiş (dk)", { exact: true }).fill("75");
+    await expect(page.getByLabel("1 sa 15 dk", { exact: true }).first()).toBeVisible();
+    await expect(page.getByText("0–75 dk", { exact: true }).first()).toBeVisible();
     await expect(page.getByRole("heading", { name: "Fiyat Geçmişi" })).toBeVisible();
   });
 
   test("negatif ücret client-side hata mesajıyla engellenir (kaydedilmez)", async ({ page }) => {
     await gotoFiyatPolitikasi(page);
-    await page.getByLabel("30 Dakika", { exact: true }).fill("-25");
+    await page.locator("#fiyat-0").fill("-25");
     await page.getByRole("button", { name: "Kaydet ve Uygula" }).click();
 
-    await expect(page.getByText("30 Dakika için geçerli bir ücret girin.")).toBeVisible();
+    await expect(page.getByText(/için geçerli bir ücret girin\.$/)).toBeVisible();
   });
 
   test("yeni fiyat politikası eklenince aktif politika güncellenir (ve test sonunda eski değere geri döndürülür)", async ({ page }) => {
@@ -43,7 +42,7 @@ test.describe("Fiyat Politikası", () => {
 
     try {
       await gotoFiyatPolitikasi(page);
-      await page.getByLabel("30 Dakika", { exact: true }).fill("77");
+      await page.locator("#fiyat-0").fill("77");
       await page.getByRole("button", { name: "Kaydet ve Uygula" }).click();
 
       await expect(page.getByText(/itibarıyla geçerli\.$/)).toBeVisible();

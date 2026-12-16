@@ -257,6 +257,11 @@ func main() {
 		r.Group(func(r chi.Router) {
 			r.Use(tokenIssuer.RequireAuth)
 
+			r.Get("/menu", api.ListMenu)
+			r.Get("/icecek-satislari", api.ListIcecekSatislari)
+			r.Post("/sessions/{id}/icecekler", api.CreateIcecekSatisi)
+			r.Get("/sessions/{id}/icecekler", api.ListIcecekSatislari)
+			r.Delete("/sessions/{id}/icecekler/{satisId}", api.CancelIcecekSatisi)
 			r.Post("/sessions/start", api.StartSession)
 			r.Get("/sessions/open", api.ListOpenSessions)
 			r.Post("/sessions/{id}/close", api.CloseSession)
@@ -302,6 +307,9 @@ func main() {
 			// Sadece is_admin=true (fiyat kuralları, kullanıcı yönetimi)
 			r.Group(func(r chi.Router) {
 				r.Use(auth.RequireAdmin)
+				r.Post("/menu", api.CreateMenuItem)
+				r.Patch("/menu/{id}", api.UpdateMenuItem)
+				r.Post("/icecek-satislari/{id}/iptal", api.CancelIcecekSatisi)
 
 				r.Get("/pricing-rules", api.ListPricingRules)
 				r.Post("/pricing-rules", api.CreatePricingRule)

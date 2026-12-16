@@ -50,6 +50,14 @@ export default function GunSonu() {
   const [yukleniyor, setYukleniyor] = useState(true);
   const [islemYapiliyor, setIslemYapiliyor] = useState(false);
 
+  const [icecekTip, setIcecekTip] = useState<Record<number,string>>({});
+  function icecekSec(s: OpenSession) {
+    return s.icecek_toplam_kurus != null && <label>İçecekler {formatKurus(s.icecek_toplam_kurus)}
+      <select value={icecekTip[s.id] ?? ""} onChange={e => setIcecekTip({...icecekTip,[s.id]: e.target.value})}>
+        <option value="">Seçin</option><option value="nakit">Nakit</option><option value="kredi_karti">Kart</option>
+      </select>
+    </label>;
+  }
   const [elleKapatId, setElleKapatId] = useState<number | null>(null);
   const [elleKapatForm, setElleKapatForm] = useState<ElleKapatForm | null>(null);
 
@@ -114,7 +122,7 @@ export default function GunSonu() {
     setBasari(null);
     setIslemYapiliyor(true);
     try {
-      await api.checkOutSession(id);
+      await api.checkOutSession(id, icecekTip[id]);
       await refresh();
     } catch (e) {
       setHata((e as Error).message);
@@ -139,7 +147,7 @@ export default function GunSonu() {
     setIslemYapiliyor(true);
     try {
       const cikisIso = new Date(elleKapatForm.cikisZamani).toISOString();
-      await api.manualCloseSession(elleKapatId, cikisIso, elleKapatForm.odemeTipi, elleKapatForm.yuvarla);
+      await api.manualCloseSession(elleKapatId, cikisIso, elleKapatForm.odemeTipi, elleKapatForm.yuvarla, icecekTip[elleKapatId]);
       setBasari(`Oturum #${elleKapatId} elle kapatıldı.`);
       setElleKapatId(null);
       setElleKapatForm(null);
@@ -254,7 +262,8 @@ export default function GunSonu() {
                             <span className="muted">({odemeTipiEtiketi(s.odeme_tipi)}, ödendi)</span>
                           </td>
                           <td>
-                            <button className="ghost" disabled={islemYapiliyor} onClick={() => cikisYaptiIsaretle(s.id)}>
+                            {icecekSec(s)}
+                            <button className="ghost" disabled={islemYapiliyor || (s.icecek_toplam_kurus != null && !icecekTip[s.id])} onClick={() => cikisYaptiIsaretle(s.id)}>
                               Çıkış Yaptı
                             </button>
                           </td>
@@ -268,7 +277,7 @@ export default function GunSonu() {
                         <td>{s.ad} {s.soyad}</td>
                         <td>{new Date(s.giris_zamani).toLocaleString()}</td>
                         <td>{formatSureMetni(s.gecen_dakika)}</td>
-                        <td>{tahminiTutar != null ? formatKurus(tahminiTutar) : "—"}</td>
+                        <td>{tahminiTutar != null ? formatKurus(tahminiTutar + (s.icecek_toplam_kurus ?? 0)) : "—"}</td>
                         <td>
                           <button className="secondary" disabled={islemYapiliyor} onClick={() => odendiIsaretle(s.id, "nakit")}>
                             Nakit Ödendi
@@ -337,7 +346,8 @@ export default function GunSonu() {
                               <div style={{ fontWeight: 600 }}>
                                 Tutar: {elleKapatTutar != null ? formatKurus(elleKapatTutar) : "—"}
                               </div>
-                              <button onClick={elleKapatOnayla} disabled={islemYapiliyor}>Onayla</button>
+                              {icecekSec(s)}
+                              <button onClick={elleKapatOnayla} disabled={islemYapiliyor || (s.icecek_toplam_kurus != null && !icecekTip[s.id])}>Onayla</button>
                               <button className="ghost" onClick={() => { setElleKapatId(null); setElleKapatForm(null); }}>
                                 Vazgeç
                               </button>

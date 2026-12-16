@@ -91,7 +91,7 @@ function agHatasiMesaji(): string {
   return "Sunucuya ulaşılamıyor. İnternet/ağ bağlantınızı ve sunucunun çalışır durumda olduğunu kontrol edip tekrar deneyin.";
 }
 
-async function request<T>(path: string, options?: RequestInit): Promise<T> {
+export async function request<T>(path: string, options?: RequestInit): Promise<T> {
   const token = getToken();
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   if (token) headers["Authorization"] = `Bearer ${token}`;
@@ -160,7 +160,10 @@ async function downloadFile(path: string, fallbackFilename: string, method: "GET
   URL.revokeObjectURL(url);
 }
 
+export interface IcecekSatir { id: number; urun_id: number; urun_adi: string; adet: number; tutar_kurus: number; odeme_tipi: string | null }
+
 export interface OpenSession {
+  icecek_toplam_kurus: number | null;
   id: number;
   customer_id: number;
   ad: string;
@@ -212,12 +215,14 @@ export interface TotpSetupInit {
 }
 
 export interface DailyBreakdown {
+  kaynaklar: Record<string, number>;
   tarih: string;
   ciro_kurus: number;
   oturum_sayisi: number;
 }
 
 export interface Report {
+  kaynaklar: Record<string, Omit<Report, "kaynaklar" | "gunluk_kirilim" | "oturum_sayisi"> & { sayisi: number }>;
   toplam_ciro_kurus: number;
   oturum_sayisi: number;
   nakit_kurus: number;
@@ -317,11 +322,12 @@ export interface PricingTierInput {
 // Verilen dakikanın düştüğü bloğun ücretini bulur. Tanımlı en yüksek blok
 // (son bloğun bitişi) bir "tur" oluşturur; bunu aşan sürelerde ücret modüler
 // (döngüsel) hesaplanır — backend'deki tierUcretiniHesapla ile aynı mantık.
-// Tolerans: ücret max(1, dakika - tolerans) dakikanın ücretidir (dakika 0 ise 0).
+// İlk tolerans dakikası ücretsizdir. Sonrasında ücret, dakika - tolerans süresine göre hesaplanır.
 // Yalnızca canlı önizleme içindir, gerçek tutar sunucuda otoriter hesaplanır.
 export function tierUcretiHesapla(dakika: number, policy: PricingPolicy | null): number | null {
   if (!policy || policy.tiers.length === 0) return null;
-  if (dakika > 0) dakika = Math.max(1, dakika - policy.yuvarlama_tolerans_dakika);
+  if (dakika > 0) dakika -= policy.yuvarlama_tolerans_dakika;
+  dakika = Math.max(0, dakika);
   const sonTier = policy.tiers[policy.tiers.length - 1];
   const turDakika = sonTier.max_dakika;
 
@@ -402,6 +408,7 @@ export interface CustomerPackage {
 
 // Müşterinin aktif paketindeki güncel hak kullanımı (kasa ekranı için).
 export interface PackageStatus {
+  bakiye_paket_sayisi?: number;
   var: boolean;
   customer_package_id?: number;
   tur?: "abonelik" | "bakiye";
@@ -480,6 +487,12 @@ export const api = {
     request<CustomerLookupResult>(`/customers/by-tc/${encodeURIComponent(tc)}`),
   lookupCustomerByPhone: (telefon: string) =>
     request<CustomerLookupResult>(`/customers/by-phone/${encodeURIComponent(telefon)}`),
+  menu: () => request<{id:number; ad:string; fiyat_kurus:number}[]>("/menu"),
+  icecekler: (id:number) => request<IcecekSatir[]>(`/sessions/${id}/icecekler`),
+  icecekEkle: (id:number, urun_id:number) => request(`/sessions/${id}/icecekler`, {
+    method:"POST", body:JSON.stringify({kalemler:[{urun_id, adet:1}]})
+  }),
+  icecekKaldir: (id:number, satis:number) => request(`/sessions/${id}/icecekler/${satis}`, {method:"DELETE"}),
   listOpenSessions: () => request<OpenSession[]>("/sessions/open"),
   startSession: (
     tc_kimlik_no: string,
@@ -499,18 +512,19 @@ export const api = {
     id: number,
     odeme_tipi: "nakit" | "kredi_karti" | "paket",
     yuvarla: boolean,
-    indirimKurus = 0,
+    indirimKurus: number | null = 0,
     paketModu: "" | "ucretsiz" | "asim" = "",
     ozelTutarKurus?: number, // yalnızca yönetici: tek seferlik elle tutar
-    sureDuzeltmeDakika?: number // yalnızca yönetici: hesaplanan süre yerine bu süre esas alınır
+    sureDuzeltmeDakika?: number,
+    icecek_odeme_tipi?: string
   ) =>
-    request<{ silindi?: boolean }>(`/sessions/${id}/close`, {
+    request<{ silindi?: boolean; icecek_toplam_kurus:number; genel_toplam_kurus:number }>(`/sessions/${id}/close`, {
       method: "POST",
       body: JSON.stringify({
         odeme_tipi,
         yuvarla,
-        indirim_kurus: indirimKurus,
-        paket_modu: paketModu,
+        ...(indirimKurus !== null && { indirim_kurus: indirimKurus }),
+        paket_modu: paketModu, icecek_odeme_tipi,
         ...(ozelTutarKurus !== undefined && { ozel_tutar_kurus: ozelTutarKurus }),
         ...(sureDuzeltmeDakika !== undefined && { sure_duzeltme_dakika: sureDuzeltmeDakika }),
       }),
@@ -531,7 +545,7 @@ export const api = {
         ...(ozelTutarKurus !== undefined && { ozel_tutar_kurus: ozelTutarKurus }),
       }),
     }),
-  checkOutSession: (id: number) => request(`/sessions/${id}/check-out`, { method: "POST" }),
+  checkOutSession: (id: number, icecek_odeme_tipi?: string) => request(`/sessions/${id}/check-out`, { method: "POST", body:JSON.stringify({icecek_odeme_tipi}) }),
   extendSessionDuration: (id: number, ekDakika: number) =>
     request<{ id: number; sure_secimi_dakika: number }>(`/sessions/${id}/extend-duration`, {
       method: "POST",
@@ -541,11 +555,11 @@ export const api = {
     id: number,
     cikis_zamani: string,
     odeme_tipi: "nakit" | "kredi_karti",
-    yuvarla: boolean
+    yuvarla: boolean, icecek_odeme_tipi?: string
   ) =>
     request(`/sessions/${id}/manual-close`, {
       method: "POST",
-      body: JSON.stringify({ cikis_zamani, odeme_tipi, yuvarla }),
+      body: JSON.stringify({ cikis_zamani, odeme_tipi, yuvarla, icecek_odeme_tipi }),
     }),
   getReport: (from: string, to: string) =>
     request<Report>(`/reports?from=${from}&to=${to}`),

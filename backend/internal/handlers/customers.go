@@ -269,20 +269,16 @@ func (a *API) StartSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var gunID int64
-	if err := a.DB.QueryRow(ctx,
-		`SELECT id FROM business_days WHERE durum = 'acik' LIMIT 1`,
-	).Scan(&gunID); err != nil {
-		writeError(w, http.StatusConflict, "gün henüz başlatılmadı, önce 'Gün Başı' yapın")
-		return
-	}
-
 	tx, err := a.DB.Begin(ctx)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "İşlem başlatılamadı, lütfen tekrar deneyin.")
 		return
 	}
 	defer tx.Rollback(ctx)
+
+	if !acikGunuKilitle(w, ctx, tx) {
+		return
+	}
 
 	var veliTelefon *string
 	if req.VeliTelefon != "" {

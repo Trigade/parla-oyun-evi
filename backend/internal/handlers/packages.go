@@ -56,10 +56,10 @@ func haftaBasi(t time.Time) time.Time {
 // abonelikHaklari, aboneliğin kalan hakkını anlatır (kasa/müşteri özeti için).
 // Bakiye pakette yalnızca BitiseKalanGun dolar.
 type abonelikHaklari struct {
-	BugunKalanDakika  int64 `json:"bugun_kalan_dakika"`
-	BuHaftaKalanGun   int64 `json:"bu_hafta_kalan_gun"`
+	BugunKalanDakika   int64 `json:"bugun_kalan_dakika"`
+	BuHaftaKalanGun    int64 `json:"bu_hafta_kalan_gun"`
 	BuHaftaKalanDakika int64 `json:"bu_hafta_kalan_dakika"`
-	BitiseKalanGun    int64 `json:"bitise_kalan_gun"`
+	BitiseKalanGun     int64 `json:"bitise_kalan_gun"`
 	// Bu hafta + sonraki haftalar (paket bitişine kadar) kalan toplam dakika.
 	ToplamKalanDakika int64 `json:"toplam_kalan_dakika"`
 }
@@ -241,7 +241,7 @@ func (a *API) ListCustomerPackages(w http.ResponseWriter, r *http.Request) {
 			tutar_kurus, COALESCE(odeme_tipi, ''), satin_alma_zamani, gecerlilik_bitis
 		FROM customer_packages
 		WHERE customer_id = $1 AND (haftalik_gun IS NOT NULL OR toplam_dakika IS NOT NULL)
-		ORDER BY satin_alma_zamani DESC`,
+		ORDER BY gecerlilik_bitis, satin_alma_zamani, id`,
 		id,
 	)
 	if err != nil {
@@ -331,6 +331,10 @@ func (a *API) PurchasePackage(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback(ctx)
 
+	if !acikGunuKilitle(w, ctx, tx) {
+		return
+	}
+
 	var musteriVarMi int64
 	if err := tx.QueryRow(ctx, `SELECT id FROM customers WHERE id = $1 AND deleted_at IS NULL`, customerID).Scan(&musteriVarMi); err != nil {
 		writeError(w, http.StatusNotFound, "müşteri bulunamadı")
@@ -415,6 +419,9 @@ func (a *API) PurchasePackage(w http.ResponseWriter, r *http.Request) {
 // kullanımını anlatır. Kasa ekranı bunu gösterir, oturum kapatma akışı da
 // aşan süreyi hesaplamak için aynı bilgiyi kullanır.
 type paketDurumu struct {
+	BakiyePaketSayisi     int `json:"bakiye_paket_sayisi,omitempty"`
+	bakiyeIDs             []int64
+	kalanlar              []int64
 	Var                   bool   `json:"var"`
 	CustomerPackageID     int64  `json:"customer_package_id,omitempty"`
 	Tur                   string `json:"tur,omitempty"` // "abonelik" | "bakiye"
@@ -434,34 +441,67 @@ type paketDurumu struct {
 	abonelikHaklari
 }
 
-// aktifPaketDurumu, müşterinin süresi dolmamış en son satın aldığı kullanılabilir
-// paketini (abonelik ya da bakiyesi bitmemiş saat bakiyeli paket) ve hak
-// kullanımını hesaplar. Paket yoksa Var=false döner. Bakiye pakette
-// KalanGunlukDakika kalan bakiyeye eşittir, böylece kasadaki "aşan süre"
-// mantığı iki türde de aynı çalışır.
+func bakiyeleriSiraylaDus(kalanlar []int64, dakika int64) ([]int64, int64) {
+	dusumler := make([]int64, len(kalanlar))
+	for i, k := range kalanlar {
+		dusumler[i], dakika, _ = bakiyedenDus(dakika, k)
+	}
+	return dusumler, dakika
+}
+
 func aktifPaketDurumu(ctx context.Context, q querier, customerID int64) (paketDurumu, error) {
+	return paketleriOku(ctx, q, customerID, false)
+}
+
+// Kapatmada seçim ve dağıtım aynı kilitli satırlara dayanır.
+func paketleriOku(ctx context.Context, q querier, customerID int64, kilitle bool) (paketDurumu, error) {
 	var d paketDurumu
 	var bitis time.Time
-	var tutar int64
-	err := q.QueryRow(ctx, `
+	sql := `
 		SELECT id, ad, COALESCE(grup, ''), COALESCE(haftalik_gun, 0), COALESCE(gunluk_dakika, 0),
 			COALESCE(toplam_dakika, 0), COALESCE(kalan_dakika, 0), tutar_kurus, gecerlilik_bitis
 		FROM customer_packages
 		WHERE customer_id = $1 AND gecerlilik_bitis > now()
 			AND (haftalik_gun IS NOT NULL OR kalan_dakika > 0)
-		ORDER BY satin_alma_zamani DESC
-		LIMIT 1`,
-		customerID,
-	).Scan(&d.CustomerPackageID, &d.Ad, &d.Grup, &d.HaftalikGun, &d.GunlukDakika,
-		&d.ToplamDakika, &d.KalanDakika, &tutar, &bitis)
-	if err != nil {
-		return paketDurumu{}, nil
+ ORDER BY gecerlilik_bitis, satin_alma_zamani, id`
+	if kilitle {
+		sql += " FOR UPDATE"
 	}
-	d.Var = true
+	rows, err := q.Query(ctx, sql, customerID)
+	if err != nil {
+		return d, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var p paketDurumu
+		var son time.Time
+		var tutar int64
+		if err := rows.Scan(&p.CustomerPackageID, &p.Ad, &p.Grup, &p.HaftalikGun, &p.GunlukDakika, &p.ToplamDakika, &p.KalanDakika, &tutar, &son); err != nil {
+			return paketDurumu{}, err
+		}
+		if !d.Var {
+			d = p
+			d.Var = true
+			bitis = son
+			d.ToplamDakika, d.KalanDakika = 0, 0
+		}
+		if d.HaftalikGun == 0 && p.HaftalikGun == 0 {
+			d.BakiyePaketSayisi++
+			d.ToplamDakika += p.ToplamDakika
+			d.KalanDakika += p.KalanDakika
+			d.KalanDegerKurus += kalanDegerKurus(tutar, p.ToplamDakika, p.KalanDakika)
+			if kilitle {
+				d.bakiyeIDs = append(d.bakiyeIDs, p.CustomerPackageID)
+				d.kalanlar = append(d.kalanlar, p.KalanDakika)
+			}
+		}
+	}
+	if err := rows.Err(); err != nil || !d.Var {
+		return paketDurumu{}, err
+	}
 	d.GecerlilikBitis = bitis.Format("2006-01-02 15:04")
 	if d.HaftalikGun == 0 {
 		d.Tur = "bakiye"
-		d.KalanDegerKurus = kalanDegerKurus(tutar, d.ToplamDakika, d.KalanDakika)
 		d.KalanGunlukDakika = d.KalanDakika
 		d.BitiseKalanGun = max(0, takvimGunFarki(time.Now(), bitis))
 		return d, nil

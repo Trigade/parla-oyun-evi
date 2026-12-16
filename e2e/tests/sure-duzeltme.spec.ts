@@ -26,9 +26,10 @@ function post(path: string, token: string, body: unknown) {
   });
 }
 
-// Backend tierUcretiSaf ile aynı mantık: ücret max(1, dakika-tolerans) dakikanın bloğudur.
+// İlk tolerans dakikası ücretsizdir, sonrasında tolerans düşülür.
 function blokUcreti(policy: Awaited<ReturnType<typeof api.getActivePricingPolicy>>, dakika: number) {
-  const d = Math.max(1, dakika - policy.yuvarlama_tolerans_dakika);
+  const d = Math.max(0, dakika - policy.yuvarlama_tolerans_dakika);
+  if (d === 0) return 0;
   const son = policy.tiers[policy.tiers.length - 1];
   const tur = d > son.max_dakika ? Math.floor(d / son.max_dakika) : 0;
   const kalan = d > son.max_dakika ? d % son.max_dakika : d;

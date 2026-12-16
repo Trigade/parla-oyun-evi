@@ -298,7 +298,7 @@ test.describe("Kasa Ekranı — İçeride Olanlar ve ödeme kapatma", () => {
     await gotoKasaEkrani(page);
     await page.getByRole("cell", { name: `${ad} Musteri` }).click();
 
-    const yuvarlaKutusu = page.getByLabel("Yuvarla (en yakın 10 TL'ye)");
+    const yuvarlaKutusu = page.getByLabel("10 TL'ye aşağı yuvarla");
     await expect(yuvarlaKutusu).not.toBeChecked();
     await yuvarlaKutusu.check();
     await expect(yuvarlaKutusu).toBeChecked();
